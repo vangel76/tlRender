@@ -320,7 +320,8 @@ namespace tl
         //! screen; see IVideoRead::setPlayhead(). "rate" is how many frames
         //! a second the playhead moves while playing, which image sequences
         //! use to skip the frames they cannot decode in time. It is zero when
-        //! the playhead stands still.
+        //! the playhead stands still: the frame there is then decoded with
+        //! more than one thread.
         //! Sequence frames are only given up on for requests made as
         //! skippable, and while "playing" is set the other requests are
         //! served before those; see getVideo().
