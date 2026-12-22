@@ -48,6 +48,7 @@ namespace tl
                 .def_rw("muteTimeout", &PlayerOptions::muteTimeout)
                 .def_rw("sleepTimeout", &PlayerOptions::sleepTimeout)
                 .def_rw("currentTime", &PlayerOptions::currentTime)
+                .def_rw("backgroundRelease", &PlayerOptions::backgroundRelease)
                 .def(nanobind::self == nanobind::self)
                 .def(nanobind::self != nanobind::self);
 

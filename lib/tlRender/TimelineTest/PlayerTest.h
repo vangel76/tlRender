@@ -31,6 +31,7 @@ namespace tl
             void _readBehind();
             void _preroll();
             void _playEveryFrame();
+            void _backgroundRelease();
             void _outsideInOut();
             void _jumps();
             void _sameTick();

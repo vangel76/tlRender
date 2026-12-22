@@ -75,6 +75,12 @@ namespace tl
         //! Current time to start at. Unset starts at the beginning.
         std::optional<OTIO_NS::RationalTime> currentTime;
 
+        //! Whether the frames in the cache, and the timeline when the player
+        //! is the last to hold it, are let go of in the background when the
+        //! player is destroyed; see System::release(). Otherwise both are
+        //! gone when the destructor returns.
+        bool backgroundRelease = false;
+
         bool operator == (const PlayerOptions&) const = default;
     };
 

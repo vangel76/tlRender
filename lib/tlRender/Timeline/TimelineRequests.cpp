@@ -9,6 +9,7 @@
 #include <tlRender/Timeline/Util.h>
 #include <tlRender/Timeline/ZipPrivate.h>
 
+#include <tlRender/IO/ReadCancel.h>
 #include <tlRender/IO/SeqIO.h>
 #include <tlRender/IO/System.h>
 
@@ -1050,6 +1051,7 @@ namespace tl
                 [this, i]
                 {
                     ftk::setCurrentThreadName(ftk::Format("tl:read{0}").arg(i));
+                    const ReadCancel cancel(readPool.cancelled);
                     while (true)
                     {
                         std::optional<ReadPool::Task> task;
@@ -1139,19 +1141,28 @@ namespace tl
                             // frame still comes out blank, since videoFrame()
                             // catches this and carries on, but it is counted
                             // and logged instead of going by in silence.
-                            task->promise.set_exception(std::current_exception());
+                            // Except on closing, where it was given up.
+                            if (readPool.cancelled)
+                            {
+                                task->promise.set_value(VideoData());
+                            }
+                            else
+                            {
+                                task->promise.set_exception(std::current_exception());
+                            }
                         }
                     }
                 }));
         }
     }
 
-    void Timeline::Private::stopReadPool()
+    void Timeline::Private::cancelReadPool()
     {
         std::list<ReadPool::Task> dropped;
         {
             std::unique_lock<std::mutex> lock(readPool.mutex);
             readPool.stopped = true;
+            readPool.cancelled = true;
             // Whatever has not started decoding is not going to be looked at,
             // so give the frames back empty rather than making the close wait
             // for a queue of them.
@@ -1163,6 +1174,11 @@ namespace tl
             task.promise.set_value(VideoData());
         }
         readPool.cv.notify_all();
+    }
+
+    void Timeline::Private::stopReadPool()
+    {
+        cancelReadPool();
         for (auto& thread : readPool.threads)
         {
             if (thread.joinable())

@@ -5,6 +5,7 @@
 
 #include <tlRender/Timeline/ColorShaders.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -68,6 +69,9 @@ namespace tl
     private:
         int _size = 0;
         std::vector<float> _table;
+        // Where each byte value falls between the table's points.
+        std::array<int, 256> _index = {};
+        std::array<float, 256> _frac = {};
     };
 #endif // TLRENDER_OCIO
 

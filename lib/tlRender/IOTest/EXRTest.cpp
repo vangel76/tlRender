@@ -4,16 +4,20 @@
 #include <tlRender/IOTest/EXRTest.h>
 
 #include <tlRender/IO/EXR.h>
+#include <tlRender/IO/ReadCancel.h>
 #include <tlRender/IO/SeqDecode.h>
 #include <tlRender/IO/System.h>
 
 #include <ImfBoxAttribute.h>
 #include <ImfChannelList.h>
+#include <ImfFloatAttribute.h>
 #include <ImfFloatVectorAttribute.h>
 #include <ImfFrameBuffer.h>
 #include <ImfHeader.h>
+#include <ImfIntAttribute.h>
 #include <ImfMatrixAttribute.h>
 #include <ImfMultiPartOutputFile.h>
+#include <ImfOutputFile.h>
 #include <ImfOutputPart.h>
 #include <ImfPartType.h>
 #include <ImfStringAttribute.h>
@@ -31,6 +35,9 @@
 #include <ftk/Core/Path.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -53,6 +60,7 @@ namespace tl
             _partial();
             _parallel();
             _lineStep();
+            _corona();
             _multipart();
             _dataWindowOutside();
             _enums();
@@ -1098,6 +1106,241 @@ namespace tl
                 _error(e.what());
             }
             _print(ftk::Format("EXR line steps: {0} reads compared").arg(count));
+            std::filesystem::remove_all(dir);
+        }
+
+        namespace
+        {
+            std::string toBase64(const std::string& value)
+            {
+                const char* chars =
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string out;
+                uint32_t bits = 0;
+                int count = 0;
+                for (const char c : value)
+                {
+                    bits = (bits << 8) | static_cast<uint8_t>(c);
+                    count += 8;
+                    while (count >= 6)
+                    {
+                        count -= 6;
+                        out.push_back(chars[(bits >> count) & 63]);
+                    }
+                }
+                if (count > 0)
+                {
+                    out.push_back(chars[(bits << (6 - count)) & 63]);
+                }
+                return out;
+            }
+
+            // The name of a color mapping operator and its ID.
+            std::string operatorName(const std::string& name, uint64_t id)
+            {
+                const std::string s = "Chaos." + name + "Operator";
+                std::string out(1, static_cast<char>(s.size()));
+                out += s;
+                out.append(reinterpret_cast<const char*>(&id), 8);
+                return out;
+            }
+
+            // The data of an operator: a hash, that it is on, and the values.
+            std::string operatorData(const std::vector<float>& values)
+            {
+                std::string out("hash\x01");
+                out.append(
+                    reinterpret_cast<const char*>(values.data()),
+                    values.size() * sizeof(float));
+                return out;
+            }
+
+            // Two stops up, a tint, and an operator nobody knows, as a render
+            // has them: the last operator first, each one's data after the
+            // name of the next, in a deflate stream among other bytes.
+            std::string coronaPipeline()
+            {
+                const std::string s =
+                    operatorName("Unknown", 3) + operatorName("Unknown", 3) +
+                    operatorName("Tint", 2) + operatorData({ 1.F }) +
+                    operatorName("Tint", 2) +
+                    operatorName("SimpleExposure", 1) + operatorData({ 1.F, .5F, .25F }) +
+                    operatorName("SimpleExposure", 1) +
+                    "Operator.Data" + std::string(1, 0) + operatorData({ 2.F });
+                const uint16_t size = static_cast<uint16_t>(s.size());
+                const uint16_t inverse = ~size;
+                std::string out("\xFF\xFF\xFF");
+                out.push_back(1); // The last block, stored.
+                out.append(reinterpret_cast<const char*>(&size), 2);
+                out.append(reinterpret_cast<const char*>(&inverse), 2);
+                return toBase64(out + s);
+            }
+        }
+
+        void EXRTest::_corona()
+        {
+            auto readSystem = _context->getSystem<ReadSystem>();
+            auto readPlugin = readSystem->getPlugin<exr::ReadPlugin>();
+            auto decode = readPlugin->decode();
+            const std::filesystem::path dir = _getTempDir() / "EXRCorona";
+            std::filesystem::create_directories(dir);
+            const int w = 40;
+            const int h = 33;
+            const auto write = [&](const std::string& name, bool pipeline)
+            {
+                const std::string out = ftk::fromFileSystem(dir / name);
+                Imf::Header header(w, h);
+                header.compression() = Imf::ZIP_COMPRESSION;
+                header.insert("corona.colorspace", Imf::StringAttribute("srgb"));
+                if (pipeline)
+                {
+                    header.insert(
+                        "corona.cm.pipeline", Imf::StringAttribute(coronaPipeline()));
+                    header.insert("corona.denoise.filtertype", Imf::IntAttribute(1));
+                    header.insert("corona.denoise.blendamount", Imf::FloatAttribute(.5F));
+                }
+                const std::vector<std::pair<std::string, float> > channels =
+                {
+                    { "R", .125F }, { "G", .125F }, { "B", .125F }, { "A", .5F },
+                    { "Denoised.R", .375F }, { "Denoised.G", .375F }, { "Denoised.B", .375F }
+                };
+                std::vector<std::vector<float> > data;
+                Imf::FrameBuffer frameBuffer;
+                for (const auto& i : channels)
+                {
+                    data.emplace_back(w * h, i.second);
+                }
+                for (size_t i = 0; i < channels.size(); ++i)
+                {
+                    header.channels().insert(channels[i].first, Imf::Channel(Imf::FLOAT));
+                    frameBuffer.insert(channels[i].first, Imf::Slice(
+                        Imf::FLOAT,
+                        reinterpret_cast<char*>(data[i].data()),
+                        sizeof(float),
+                        w * sizeof(float)));
+                }
+                Imf::OutputFile file(out.c_str(), header);
+                file.setFrameBuffer(frameBuffer);
+                file.writePixels(h);
+                return out;
+            };
+            const auto read = [&](const std::string& fileName, const IOOptions& options)
+            {
+                return decode->readVideo(
+                    fileName, nullptr, OTIO_NS::RationalTime(0.0, 24.0), options).image;
+            };
+            const auto isColor = [&](
+                const std::shared_ptr<ftk::Image>& image,
+                const std::array<float, 4>& color)
+            {
+                // The picture is half floats, and the layers what the file has.
+                const bool f16 = ftk::ImageType::RGBA_F16 == image->getInfo().type;
+                bool out = ftk::Size2I(w, h) == image->getSize() &&
+                    (f16 || ftk::ImageType::RGBA_F32 == image->getInfo().type);
+                for (int i = 0; out && i < w * h * 4; ++i)
+                {
+                    const float v = f16 ?
+                        static_cast<float>(reinterpret_cast<const half*>(image->getData())[i]) :
+                        reinterpret_cast<const float*>(image->getData())[i];
+                    out = std::abs(v - color[i % 4]) < .001F;
+                }
+                return out;
+            };
+            try
+            {
+                const std::string cxr = write("Render.cxr", true);
+                FTK_CHECK(readSystem->getPlugin(ftk::Path(cxr)) == readPlugin);
+
+                // The picture is the first layer, and the render as it is in
+                // the file the next one.
+                const IOInfo info = decode->getInfo(cxr);
+                FTK_CHECK(info.video.size() > 1);
+                FTK_CHECK("Beauty" == info.video[0].name);
+                FTK_CHECK(1 == info.tags.count("Tone Mapped"));
+                FTK_CHECK(1 == info.tags.count("Chromaticities"));
+
+                // Half of the denoised render, and the color mapping.
+                const std::array<float, 4> color = { 1.F, .5F, .25F, .5F };
+                for (const std::string& parallel : { "0", "1" })
+                {
+                    IOOptions options;
+                    options["SeqIO/Parallel"] = parallel;
+                    const auto image = read(cxr, options);
+                    FTK_CHECK(isColor(image, color));
+                    FTK_CHECK("Unknown" == image->getTags().at("Not Applied"));
+                }
+                IOOptions options;
+                options["SeqIO/LineStep"] = "4";
+                FTK_CHECK(isColor(read(cxr, options), color));
+                options["SeqIO/Thumbnail"] = "1";
+                FTK_CHECK(isColor(read(cxr, options), color));
+                options.clear();
+                options["Layer"] = "1";
+                FTK_CHECK(isColor(read(cxr, options), { .125F, .125F, .125F, .5F }));
+
+                // An EXR with the same attributes has been through all that,
+                // but its colors are known just the same.
+                const std::string exr = write("Render.exr", true);
+                const IOInfo exrInfo = decode->getInfo(exr);
+                FTK_CHECK("Beauty" != exrInfo.video[0].name);
+                FTK_CHECK(1 == exrInfo.tags.count("Tone Mapped"));
+                FTK_CHECK(isColor(read(exr, IOOptions()), { .125F, .125F, .125F, .5F }));
+
+                // Without a pipeline that can be read, the picture says so. The
+                // denoised render is what the frame buffer shows by default.
+                const auto image = read(write("Plain.cxr", false), IOOptions());
+                FTK_CHECK(isColor(image, { .375F, .375F, .375F, .5F }));
+                FTK_CHECK("color mapping" == image->getTags().at("Not Applied"));
+
+                // Given up when the file is closed, and only then.
+                {
+                    std::atomic<bool> flag = false;
+                    const ReadCancel cancel(flag);
+                    FTK_CHECK(isColor(read(cxr, IOOptions()), color));
+                    flag = true;
+                    bool cancelled = false;
+                    try
+                    {
+                        read(cxr, IOOptions());
+                    }
+                    catch (const std::exception&)
+                    {
+                        cancelled = true;
+                    }
+                    FTK_CHECK(cancelled);
+                }
+                FTK_CHECK(!ReadCancel::isCancelled());
+
+                // More at a time than there are turns.
+                std::vector<std::thread> threads;
+                std::atomic<int> count = 0;
+                for (int i = 0; i < 24; ++i)
+                {
+                    threads.emplace_back([&, i]
+                        {
+                            try
+                            {
+                                IOOptions options;
+                                if (0 == i % 3)
+                                {
+                                    options["SeqIO/Thumbnail"] = "1";
+                                }
+                                count += isColor(read(cxr, options), color);
+                            }
+                            catch (const std::exception&)
+                            {}
+                        });
+                }
+                for (auto& thread : threads)
+                {
+                    thread.join();
+                }
+                FTK_CHECK(24 == count);
+            }
+            catch (const std::exception& e)
+            {
+                _error(e.what());
+            }
             std::filesystem::remove_all(dir);
         }
 

@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright Contributors to the tlRender project.
 
+#include <tlRender/IO/CXRPrivate.h>
 #include <tlRender/IO/EXRPrivate.h>
+#include <tlRender/IO/ReadCancel.h>
 
 #include <ftk/Core/Format.h>
 #include <ftk/Core/LogSystem.h>
+#include <ftk/Core/Memory.h>
+#include <ftk/Core/Path.h>
+#include <ftk/Core/String.h>
 
 #include <ImfChannelList.h>
 #include <ImfFrameBuffer.h>
 #include <ImfInputPart.h>
 #include <ImfMultiPartInputFile.h>
+#include <ImfStringAttribute.h>
 #include <ImfThreading.h>
+
+#include <half.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <list>
+#include <mutex>
 #include <sstream>
+#include <stdexcept>
 
 namespace tl
 {
@@ -145,6 +158,177 @@ namespace tl
                 return data[value];
             }
 
+            //! Say what the color of a Corona image is, which its header only
+            //! does in Corona's own way: linear Rec.709, and with the frame
+            //! buffer's tone mapping applied.
+            void coronaTags(const Imf::Header& header, bool cxr, ftk::ImageTags& tags)
+            {
+                const auto* colorSpace =
+                    header.findTypedAttribute<Imf::StringAttribute>("corona.colorspace");
+                const bool declared =
+                    tags.count("Chromaticities") || tags.count("colorInteropID");
+                if (cxr ||
+                    (!declared && colorSpace && "srgb" == colorSpace->value()))
+                {
+                    tags["Tone Mapped"] = "Corona";
+                    if (!declared)
+                    {
+                        tags["Chromaticities"] = ".64 .33 .3 .6 .15 .06 .3127 .329";
+                    }
+                }
+            }
+
+            bool isCXR(const std::string& fileName)
+            {
+                return ".cxr" == ftk::toLower(ftk::Path(fileName).getExt());
+            }
+
+            //! What a read that is no longer wanted ends with.
+            struct Cancelled : public std::runtime_error
+            {
+                Cancelled() : std::runtime_error("Cancelled") {}
+            };
+
+            void checkCancelled()
+            {
+                if (ReadCancel::isCancelled())
+                {
+                    throw Cancelled();
+                }
+            }
+
+            //! Lets a number of threads in at a time, in the order they came,
+            //! which is the order the frames are wanted in.
+            class Gate
+            {
+            public:
+                explicit Gate(int count) :
+                    _free(count)
+                {}
+
+                void enter()
+                {
+                    std::unique_lock<std::mutex> lock(_mutex);
+                    const auto i = _waiting.insert(_waiting.end(), 0);
+                    while (_free <= 0 || i != _waiting.begin())
+                    {
+                        if (ReadCancel::isCancelled())
+                        {
+                            _waiting.erase(i);
+                            _cv.notify_all();
+                            throw Cancelled();
+                        }
+                        _cv.wait_for(lock, std::chrono::milliseconds(20));
+                    }
+                    _waiting.erase(i);
+                    --_free;
+                    _cv.notify_all();
+                }
+
+                void leave()
+                {
+                    {
+                        std::unique_lock<std::mutex> lock(_mutex);
+                        ++_free;
+                    }
+                    _cv.notify_all();
+                }
+
+            private:
+                int _free = 0;
+                std::list<int> _waiting;
+                std::condition_variable _cv;
+                std::mutex _mutex;
+            };
+
+            //! A CXR file read into memory in one go.
+            //!
+            //! A CXR holds a hundred channels or more, which are compressed
+            //! together, so any picture from it needs all of its hundreds of
+            //! megabytes. The frames of a sequence are asked for together, and
+            //! reading them all at the same time makes the first one as late
+            //! as the last. A few at a time, they arrive one after another in
+            //! the same time overall. How many are held in memory while they
+            //! are decoded is limited as well.
+            //!
+            //! Thumbnails have a turn of their own, so that neither waits for
+            //! all of the other, and a frame that is waited for has none.
+            class MemoryFile
+            {
+            public:
+                enum class Use
+                {
+                    Frame,
+                    Thumbnail,
+                    Waited
+                };
+
+                MemoryFile(const std::string& fileName, Use use)
+                {
+                    static Gate frames(8);
+                    static Gate thumbnails(1);
+                    static Gate reads(2);
+                    switch (use)
+                    {
+                    case Use::Frame: _turn.take(frames); break;
+                    case Use::Thumbnail: _turn.take(thumbnails); break;
+                    default: break;
+                    }
+                    Turn readTurn;
+                    if (Use::Frame == use)
+                    {
+                        readTurn.take(reads);
+                    }
+                    auto f = ftk::FileIO::create(
+                        fileName, ftk::FileMode::Read, ftk::FileRead::Normal);
+                    _mem.size = f->getSize();
+                    _data = std::make_unique_for_overwrite<uint8_t[]>(_mem.size);
+                    // In pieces, so that closing the file does not wait for
+                    // the whole of it.
+                    const size_t piece = 32 * ftk::megabyte;
+                    for (size_t i = 0; i < _mem.size; i += piece)
+                    {
+                        checkCancelled();
+                        f->read(_data.get() + i, std::min(piece, _mem.size - i));
+                    }
+                    _mem.p = _data.get();
+                }
+
+                const ftk::MemFile& getMem() const
+                {
+                    return _mem;
+                }
+
+            private:
+                struct Turn
+                {
+                    Turn() = default;
+                    Turn(const Turn&) = delete;
+                    Turn& operator = (const Turn&) = delete;
+
+                    ~Turn()
+                    {
+                        if (p)
+                        {
+                            p->leave();
+                        }
+                    }
+
+                    void take(Gate& value)
+                    {
+                        value.enter();
+                        p = &value;
+                    }
+
+                    Gate* p = nullptr;
+                };
+
+                // Ends after the memory is freed.
+                Turn _turn;
+                std::unique_ptr<uint8_t[]> _data;
+                ftk::MemFile _mem;
+            };
+
             class File
             {
             public:
@@ -182,6 +366,19 @@ namespace tl
                             headers.push_back(&_f->header(part));
                         }
                         readPartTags(headers, _info.tags);
+                    }
+
+                    // Only a file that is named one is a CXR: an EXR that was
+                    // made from one can have all of its attributes, and what
+                    // they ask for has been done to it already.
+                    const bool cxr = 1 == partsCount && isCXR(fileName);
+                    if (partsCount > 0)
+                    {
+                        coronaTags(_f->header(0), cxr, _info.tags);
+                    }
+                    if (cxr)
+                    {
+                        _addBeauty();
                     }
 
                     // Get the layers.
@@ -447,6 +644,11 @@ namespace tl
                     if (layer >= 0 && layer < static_cast<int>(_info.video.size()) && layer < static_cast<int>(_layers.size()))
                     {
                         Imf::InputPart imfPart(*_f, _layers[layer].part);
+                        if (_layers[layer].beauty)
+                        {
+                            out.image = _readBeauty(imfPart);
+                            return out;
+                        }
                         const Imf::Header& imfHeader = _f->header(_layers[layer].part);
                         const ftk::Box2I displayWindow = fromImath(imfHeader.displayWindow());
                         const ftk::Box2I dataWindow = fromImath(imfHeader.dataWindow());
@@ -654,7 +856,184 @@ namespace tl
                     //! Whether this layer reads into planes rather than into
                     //! interleaved pixels.
                     bool planar = false;
+                    //! Whether this is the picture made from a CXR rather
+                    //! than channels of the file.
+                    bool beauty = false;
                 };
+
+                //! Add the layer that is the picture of a CXR. It is the first
+                //! one, and the render as it was before the post processing is
+                //! after it with the rest of the channels.
+                void _addBeauty()
+                {
+                    const Imf::Header& header = _f->header(0);
+                    for (const char* i : { "R", "G", "B" })
+                    {
+                        const Imf::Channel* channel = header.channels().findChannel(i);
+                        if (!channel || channel->xSampling != 1 || channel->ySampling != 1)
+                        {
+                            return;
+                        }
+                    }
+                    const ftk::Box2I displayWindow = fromImath(header.displayWindow());
+                    ftk::ImageInfo info;
+                    info.name = "Beauty";
+                    info.size.w = displayWindow.w();
+                    info.size.h = displayWindow.h();
+                    info.type = ftk::ImageType::RGBA_F16;
+                    info.pixelAspectRatio = header.pixelAspectRatio();
+                    info.layout.mirror.y = true;
+                    _info.video.push_back(info);
+                    Layer layer;
+                    layer.beauty = true;
+                    _layers.push_back(layer);
+                }
+
+                //! Read the render and apply the frame buffer's settings.
+                std::shared_ptr<ftk::Image> _readBeauty(Imf::InputPart& imfPart)
+                {
+                    const Imf::Header& header = _f->header(0);
+                    const ftk::Box2I displayWindow = fromImath(header.displayWindow());
+                    const ftk::Box2I dataWindow = fromImath(header.dataWindow());
+                    const int w = dataWindow.w();
+                    const int h = dataWindow.h();
+                    const size_t size = static_cast<size_t>(w) * h;
+                    cxr::Settings settings = cxr::getSettings(header);
+
+                    // Everything at once: each read decodes every channel of
+                    // the file.
+                    cxr::Planes rgb;
+                    cxr::Planes denoised;
+                    std::vector<float> alpha(size, 0.F);
+                    Imf::FrameBuffer frameBuffer;
+                    const auto insert = [&](
+                        const std::string& name,
+                        std::vector<float>& plane,
+                        float fill)
+                    {
+                        plane.resize(size, 0.F);
+                        frameBuffer.insert(name, Imf::Slice::Make(
+                            Imf::PixelType::FLOAT,
+                            plane.data(),
+                            header.dataWindow(),
+                            sizeof(float),
+                            w * sizeof(float),
+                            1,
+                            1,
+                            fill));
+                    };
+                    const std::array<std::string, 3> names = { "R", "G", "B" };
+                    for (const auto& name : names)
+                    {
+                        settings.denoise &=
+                            header.channels().findChannel("Denoised." + name) != nullptr;
+                    }
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        insert(names[c], rgb[c], 0.F);
+                        if (settings.denoise)
+                        {
+                            insert("Denoised." + names[c], denoised[c], 0.F);
+                        }
+                    }
+                    insert("A", alpha, 1.F);
+                    imfPart.setFrameBuffer(frameBuffer);
+                    try
+                    {
+                        // A few of the compressed blocks at a time when it is
+                        // one thread that decodes them, which costs nothing
+                        // and lets a file be closed in between.
+                        const int step = _numThreads > 0 ? h : 128;
+                        for (int y = dataWindow.min.y; y <= dataWindow.max.y; y += step)
+                        {
+                            checkCancelled();
+                            imfPart.readPixels(y, std::min(y + step - 1, dataWindow.max.y));
+                        }
+                    }
+                    catch (const Cancelled&)
+                    {
+                        throw;
+                    }
+                    catch (const std::exception&)
+                    {
+                        // Keep what there is of a file that is still being
+                        // written; see read().
+                        const int y = _readScanLines(imfPart, dataWindow);
+                        if (y == dataWindow.min.y)
+                        {
+                            throw;
+                        }
+                        const size_t start = static_cast<size_t>(y - dataWindow.min.y) * w;
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            std::fill(rgb[c].begin() + start, rgb[c].end(), 0.F);
+                            if (settings.denoise)
+                            {
+                                std::fill(denoised[c].begin() + start, denoised[c].end(), 0.F);
+                            }
+                        }
+                        std::fill(alpha.begin() + start, alpha.end(), 0.F);
+                    }
+
+                    if (settings.denoise)
+                    {
+                        const float amount = settings.denoiseAmount;
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            for (size_t i = 0; i < size; ++i)
+                            {
+                                rgb[c][i] =
+                                    amount * denoised[c][i] + (1.F - amount) * rgb[c][i];
+                            }
+                        }
+                    }
+                    checkCancelled();
+                    const int threads = std::max(1, _numThreads);
+                    cxr::process(rgb, w, h, settings, threads);
+
+                    auto out = ftk::Image::create(_info.video[0]);
+                    ftk::ImageTags tags = _info.tags;
+                    if (!settings.notApplied.empty())
+                    {
+                        tags["Not Applied"] = ftk::join(settings.notApplied, ", ");
+                    }
+                    out->setTags(tags);
+                    const ftk::Box2I window = ftk::intersect(displayWindow, dataWindow);
+                    if (!(displayWindow == dataWindow))
+                    {
+                        out->zero();
+                    }
+                    if (window.min.x > window.max.x || window.min.y > window.max.y)
+                    {
+                        return out;
+                    }
+                    half* data = reinterpret_cast<half*>(out->getData());
+                    cxr::parallelFor(window.h(), threads, [&](int y0, int y1)
+                        {
+                            const auto toHalf = [](float v)
+                            {
+                                return half(std::clamp<float>(v, -HALF_MAX, HALF_MAX));
+                            };
+                            for (int y = window.min.y + y0; y < window.min.y + y1; ++y)
+                            {
+                                size_t i =
+                                    static_cast<size_t>(y - dataWindow.min.y) * w +
+                                    (window.min.x - dataWindow.min.x);
+                                half* p = data + 4 * (
+                                    static_cast<size_t>(y - displayWindow.min.y) *
+                                        displayWindow.w() +
+                                    (window.min.x - displayWindow.min.x));
+                                for (int x = window.min.x; x <= window.max.x; ++x, ++i, p += 4)
+                                {
+                                    p[0] = toHalf(rgb[0][i]);
+                                    p[1] = toHalf(rgb[1][i]);
+                                    p[2] = toHalf(rgb[2][i]);
+                                    p[3] = toHalf(alpha[i]);
+                                }
+                            }
+                        });
+                    return out;
+                }
 
                 //! Read one scanline at a time from the top of the window,
                 //! stopping at the first that is not there. Returns the row it
@@ -913,6 +1292,17 @@ namespace tl
                 i != options.end() && "1" == i->second)
             {
                 numThreads = Imf::globalThreadCount();
+            }
+            if (!mem && isCXR(fileName))
+            {
+                const MemoryFile file(
+                    fileName,
+                    numThreads > 0 ?
+                        MemoryFile::Use::Waited :
+                        (options.count("SeqIO/Thumbnail") ?
+                            MemoryFile::Use::Thumbnail :
+                            MemoryFile::Use::Frame));
+                return File(fileName, &file.getMem(), numThreads).read(fileName, time, options);
             }
             return File(fileName, mem, numThreads).read(fileName, time, options);
         }

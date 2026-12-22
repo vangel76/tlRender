@@ -391,6 +391,8 @@ namespace tl
             std::condition_variable cv;
             std::mutex mutex;
             bool stopped = false;
+            //! Set on closing, for the frames that are being decoded.
+            std::atomic<bool> cancelled = false;
             //! A copy of the request priority, guarded by the pool's mutex.
             std::optional<RequestPriority> priority;
             //! How long a frame takes to decode, in seconds, averaged over
@@ -402,6 +404,9 @@ namespace tl
         // Start and stop the decoding threads.
         void startReadPool(size_t threadCount);
         void stopReadPool();
+        // Give back the queued frames and give up the ones being decoded,
+        // without waiting for them.
+        void cancelReadPool();
         // Decode on the pool. The future carries an empty VideoData if the
         // decode throws, which is what a reader did with a failed frame.
         std::future<VideoData> submitRead(

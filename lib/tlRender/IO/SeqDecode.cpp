@@ -3,6 +3,7 @@
 
 #include <tlRender/IO/SeqDecode.h>
 
+#include <tlRender/IO/ReadCancel.h>
 #include <tlRender/IO/SeqIO.h>
 
 #include <ftk/Core/FileIO.h>
@@ -266,6 +267,7 @@ namespace tl
             whole.erase("SeqIO/LineStep");
             key = whole;
             key.erase("SeqIO/Parallel");
+            key.erase("SeqIO/Thumbnail");
             std::unique_lock<std::mutex> lock(_cacheMutex);
             if (_cacheImage && name == _cacheName && key == _cacheOptions)
             {
@@ -396,6 +398,12 @@ namespace tl
         }
         catch (const std::exception&)
         {
+            // Given up rather than missing.
+            if (ReadCancel::isCancelled())
+            {
+                throw;
+            }
+
             // The frame did not read. Which frames a sequence has is only
             // discovered by trying, so that a complete sequence pays nothing
             // for this. A frame that is there but half written counts as
@@ -425,7 +433,12 @@ namespace tl
                         return out;
                     }
                     catch (const std::exception&)
-                    {}
+                    {
+                        if (ReadCancel::isCancelled())
+                        {
+                            throw;
+                        }
+                    }
                     i = prev;
                 }
                 return _missingVideo(time, missingFrames);

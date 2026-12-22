@@ -8,6 +8,7 @@ set(HEADERS
     PNG.h
     Plugin.h
     Read.h
+    ReadCancel.h
     SeqDecode.h
     SeqIO.h
     System.h
@@ -24,6 +25,7 @@ set(SOURCE
     PNGWrite.cpp
     Plugin.cpp
     Read.cpp
+    ReadCancel.cpp
     SeqDecode.cpp
     SeqIO.cpp
     SeqIOWrite.cpp
@@ -32,8 +34,8 @@ set(SOURCE
 
 if(TLRENDER_EXR)
     list(APPEND HEADERS EXR.h)
-    list(APPEND HEADERS_PRIVATE EXRPrivate.h)
-    list(APPEND SOURCE EXR.cpp EXRRead.cpp EXRWrite.cpp)
+    list(APPEND HEADERS_PRIVATE CXRPrivate.h EXRPrivate.h)
+    list(APPEND SOURCE CXR.cpp CXRBloom.cpp EXR.cpp EXRRead.cpp EXRWrite.cpp)
 endif()
 if(EMSCRIPTEN)
     list(APPEND HEADERS WebCodecs.h)
@@ -88,7 +90,7 @@ target_link_libraries(tlIO PUBLIC tlCore ftk::ftkGL)
 
 if(TLRENDER_EXR)
     target_compile_definitions(tlIO PUBLIC TLRENDER_EXR)
-    target_link_libraries(tlIO PRIVATE OpenEXR::OpenEXR)
+    target_link_libraries(tlIO PRIVATE OpenEXR::OpenEXR ZLIB::ZLIB)
 endif()
 if(TLRENDER_FFMPEG_PLUGIN)
     target_compile_definitions(tlIO PUBLIC TLRENDER_FFMPEG_PLUGIN)

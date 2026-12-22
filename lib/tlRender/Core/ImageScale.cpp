@@ -8,9 +8,14 @@ extern "C"
 {
 #include <libswscale/swscale.h>
 }
+#endif // TLRENDER_FFMPEG
 
 #include <half.h>
-#endif // TLRENDER_FFMPEG
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <vector>
 
 namespace tl
 {
@@ -418,6 +423,191 @@ namespace tl
                 outStrides);
         }
 #endif // TLRENDER_FFMPEG
+        return out;
+    }
+
+    namespace
+    {
+        //! A sample from zero to one. Anything that is not a number is zero:
+        //! the comparison is written so that it fails for one.
+        template<typename T>
+        float toUnit(T value)
+        {
+            if constexpr (std::numeric_limits<T>::is_integer)
+            {
+                return static_cast<float>(
+                    static_cast<double>(value) / std::numeric_limits<T>::max());
+            }
+            else
+            {
+                const float f = value;
+                return f > 0.F ? std::min(f, 1.F) : 0.F;
+            }
+        }
+
+        //! Where the samples of the output's pixels fall along one axis.
+        std::vector<int> getSamplePositions(int in, int out, bool mirror)
+        {
+            const int count = out * imageSamples;
+            std::vector<int> positions(count);
+            for (int i = 0; i < count; ++i)
+            {
+                const int64_t p =
+                    ((i * static_cast<int64_t>(2) + 1) * in) / (count * static_cast<int64_t>(2));
+                positions[i] = static_cast<int>(mirror ? (in - 1 - p) : p);
+            }
+            return positions;
+        }
+
+        //! Average the samples. "get" reads the pixel of a row into four
+        //! channels.
+        template<typename Get>
+        void sample(
+            const ftk::ImageInfo& info,
+            const uint8_t* data,
+            size_t stride,
+            const std::shared_ptr<ftk::Image>& out,
+            const Get& get)
+        {
+            const ftk::Size2I& size = out->getSize();
+            const std::vector<int> xs =
+                getSamplePositions(info.size.w, size.w, info.layout.mirror.x);
+            const std::vector<int> ys =
+                getSamplePositions(info.size.h, size.h, info.layout.mirror.y);
+            constexpr float scale = 255.F / (imageSamples * imageSamples);
+            std::vector<float> sums(static_cast<size_t>(size.w) * 4);
+            uint8_t* q = out->getData();
+            for (int y = 0; y < size.h; ++y)
+            {
+                std::fill(sums.begin(), sums.end(), 0.F);
+                for (int j = 0; j < imageSamples; ++j)
+                {
+                    const uint8_t* row = data + ys[y * imageSamples + j] * stride;
+                    const int* x = xs.data();
+                    for (float* s = sums.data(); s != sums.data() + sums.size(); s += 4)
+                    {
+                        for (int i = 0; i < imageSamples; ++i, ++x)
+                        {
+                            float v[4] = { 0.F, 0.F, 0.F, 1.F };
+                            get(row, *x, v);
+                            s[0] += v[0];
+                            s[1] += v[1];
+                            s[2] += v[2];
+                            s[3] += v[3];
+                        }
+                    }
+                }
+                for (const float s : sums)
+                {
+                    *q++ = static_cast<uint8_t>(s * scale + .5F);
+                }
+            }
+        }
+
+        //! Interleaved samples of one type.
+        template<typename T>
+        void sampleInterleaved(
+            const ftk::ImageInfo& info,
+            const uint8_t* data,
+            const std::shared_ptr<ftk::Image>& out)
+        {
+            const int channels = ftk::getChannelCount(info.type);
+            sample(
+                info, data, info.getByteCount() / info.size.h, out,
+                [channels](const uint8_t* row, int x, float v[4])
+                {
+                    const T* p = reinterpret_cast<const T*>(row) +
+                        static_cast<size_t>(x) * channels;
+                    if (channels >= 3)
+                    {
+                        v[0] = toUnit(p[0]);
+                        v[1] = toUnit(p[1]);
+                        v[2] = toUnit(p[2]);
+                    }
+                    else
+                    {
+                        v[0] = v[1] = v[2] = toUnit(p[0]);
+                    }
+                    if (0 == channels % 2)
+                    {
+                        v[3] = toUnit(p[channels - 1]);
+                    }
+                });
+        }
+    }
+
+    std::shared_ptr<ftk::Image> sampleImage(
+        const std::shared_ptr<ftk::Image>& image,
+        const ftk::Size2I& size)
+    {
+        if (!image || !image->isValid() || !size.isValid())
+        {
+            return nullptr;
+        }
+        const ftk::ImageInfo& info = image->getInfo();
+        const uint8_t* data = image->getData();
+        auto out = ftk::Image::create(size, ftk::ImageType::RGBA_U8);
+        switch (info.type)
+        {
+        case ftk::ImageType::L_U8:
+        case ftk::ImageType::LA_U8:
+        case ftk::ImageType::RGB_U8:
+        case ftk::ImageType::RGBA_U8:
+            sampleInterleaved<uint8_t>(info, data, out);
+            break;
+        case ftk::ImageType::L_U16:
+        case ftk::ImageType::LA_U16:
+        case ftk::ImageType::RGB_U16:
+        case ftk::ImageType::RGBA_U16:
+            sampleInterleaved<uint16_t>(info, data, out);
+            break;
+        case ftk::ImageType::L_U32:
+        case ftk::ImageType::LA_U32:
+        case ftk::ImageType::RGB_U32:
+        case ftk::ImageType::RGBA_U32:
+            sampleInterleaved<uint32_t>(info, data, out);
+            break;
+        case ftk::ImageType::L_F16:
+        case ftk::ImageType::LA_F16:
+        case ftk::ImageType::RGB_F16:
+        case ftk::ImageType::RGBA_F16:
+            sampleInterleaved<half>(info, data, out);
+            break;
+        case ftk::ImageType::L_F32:
+        case ftk::ImageType::LA_F32:
+        case ftk::ImageType::RGB_F32:
+        case ftk::ImageType::RGBA_F32:
+            sampleInterleaved<float>(info, data, out);
+            break;
+        case ftk::ImageType::RGB_U10:
+            sample(
+                info, data, info.getByteCount() / info.size.h, out,
+                [](const uint8_t* row, int x, float v[4])
+                {
+                    // Red in the high bits.
+                    uint32_t p = 0;
+                    std::memcpy(&p, row + static_cast<size_t>(x) * 4, 4);
+                    v[0] = (p >> 22) / 1023.F;
+                    v[1] = ((p >> 12) & 1023) / 1023.F;
+                    v[2] = ((p >> 2) & 1023) / 1023.F;
+                });
+            break;
+        case ftk::ImageType::RGB_F16_P:
+        {
+            const size_t plane = static_cast<size_t>(info.size.w) * info.size.h;
+            sample(
+                info, data, static_cast<size_t>(info.size.w) * 2, out,
+                [plane](const uint8_t* row, int x, float v[4])
+                {
+                    const half* p = reinterpret_cast<const half*>(row) + x;
+                    v[0] = toUnit(p[0]);
+                    v[1] = toUnit(p[plane]);
+                    v[2] = toUnit(p[plane * 2]);
+                });
+            break;
+        }
+        default: return nullptr;
+        }
         return out;
     }
 }

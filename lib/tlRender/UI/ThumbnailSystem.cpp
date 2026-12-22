@@ -6,6 +6,7 @@
 
 #include <tlRender/Timeline/Timeline.h>
 
+#include <tlRender/IO/ReadCancel.h>
 #include <tlRender/IO/System.h>
 
 #include <tlRender/Core/AudioResample.h>
@@ -425,6 +426,8 @@ namespace tl
                 std::shared_ptr<ImageScale> scale;
                 std::atomic<bool> ioCacheClear = false;
                 std::atomic<bool> playbackHold = false;
+                //! Set on shutdown, for the picture that is being read.
+                std::atomic<bool> cancelled = false;
                 std::condition_variable cv;
                 std::thread thread;
                 std::atomic<bool> running;
@@ -496,13 +499,13 @@ namespace tl
 
             p.thumbnailMutex.cache.setMax(p.cacheOptions->get().thumbnailMB * ftk::megabyte);
             p.ioCache.setMax(ioCacheMax);
-#if defined(TLRENDER_FFMPEG)
             p.thumbnailThread.running = true;
             p.thumbnailThread.thread = std::thread(
                 [this]
                 {
                     FTK_P();
                     ftk::setCurrentThreadName("tl:thumb-image");
+                    const ReadCancel cancel(p.thumbnailThread.cancelled);
                     _thumbnailRun();
                     {
                         std::unique_lock<std::mutex> lock(p.thumbnailMutex.mutex);
@@ -511,12 +514,6 @@ namespace tl
                     p.thumbnailThread.scale.reset();
                     _thumbnailCancel();
                 });
-#else // TLRENDER_FFMPEG
-            // The thumbnails are scaled with FFmpeg, like the audio is
-            // resampled with it; without FFmpeg requests cancel rather than
-            // wait forever.
-            p.thumbnailMutex.stopped = true;
-#endif // TLRENDER_FFMPEG
 
             p.waveformMutex.cache.setMax(p.cacheOptions->get().waveformMB * ftk::megabyte);
             
@@ -596,6 +593,7 @@ namespace tl
             {
                 std::unique_lock<std::mutex> lock(p.thumbnailMutex.mutex);
                 p.thumbnailThread.running = false;
+                p.thumbnailThread.cancelled = true;
             }
             p.thumbnailThread.cv.notify_one();
             {
@@ -1001,6 +999,9 @@ namespace tl
 
         namespace
         {
+            // Sampled where that is possible, which is everything but YUV:
+            // that is left to the scaler.
+            //
             // The scaler is keyed by its formats, so the caller's slot is
             // reused across the frames of one file and replaced when a
             // request brings a different image or size.
@@ -1012,9 +1013,11 @@ namespace tl
                 const std::string& path)
             {
                 const ftk::ImageInfo outputInfo(size, ftk::ImageType::RGBA_U8);
-                if (!scale ||
+                auto out = sampleImage(image, size);
+                if (!out && (
+                    !scale ||
                     scale->getInputInfo() != image->getInfo() ||
-                    scale->getOutputInfo() != outputInfo)
+                    scale->getOutputInfo() != outputInfo))
                 {
                     scale = ImageScale::create(image->getInfo(), outputInfo);
                     // Said once per scaler rather than once per frame: the
@@ -1031,7 +1034,10 @@ namespace tl
                             ftk::LogType::Warning);
                     }
                 }
-                auto out = scale->process(image);
+                if (!out)
+                {
+                    out = scale->process(image);
+                }
                 // Shown as sRGB wherever a thumbnail goes: a Display P3
                 // picture's taken into it, or its colors would be duller.
                 const bool displayP3 = isDisplayP3(image->getTags());
@@ -1053,6 +1059,17 @@ namespace tl
                     }
                     tags[thumbnailPathTag] = path;
                     out->setTags(tags);
+
+                    // A finished picture has been multiplied by its alpha,
+                    // and must not be a second time when it is drawn.
+                    if (tags.count("Tone Mapped"))
+                    {
+                        uint8_t* p = out->getData();
+                        for (int i = 0; i < size.w * size.h; ++i)
+                        {
+                            p[i * 4 + 3] = 255;
+                        }
+                    }
                 }
                 return out;
             }
@@ -1129,8 +1146,13 @@ namespace tl
                                 const OTIO_NS::RationalTime time =
                                     request->time.value_or(
                                         info.videoTime->start_time());
+                                // No more lines than the thumbnail samples.
+                                IOOptions readOptions = thumbnailOptions(request->options);
+                                readOptions["SeqIO/Thumbnail"] = "1";
+                                readOptions["SeqIO/LineStep"] = ftk::Format("{0}").arg(
+                                    std::max(1, info.video[0].size.h / (size.h * imageSamples)));
                                 auto videoRequest = timeline->readMedia(
-                                    request->mediaPath, time, thumbnailOptions(request->options));
+                                    request->mediaPath, time, readOptions);
                                 if (videoRequest.valid())
                                 {
                                     const auto videoData = videoRequest.get();

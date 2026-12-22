@@ -52,4 +52,17 @@ namespace tl
     private:
         FTK_PRIVATE();
     };
+
+    //! How many samples sampleImage() takes across a pixel, and down it.
+    constexpr int imageSamples = 3;
+
+    //! Make a small RGBA_U8 picture of an image, such as a thumbnail.
+    //!
+    //! A pixel is the average of a few samples of the image rather than of
+    //! everything it covers, so the time depends on the size of the picture
+    //! made and not on the size of the image, and it needs no FFmpeg. Returns
+    //! nothing for the YUV types, which ImageScale converts.
+    TL_CORE_API std::shared_ptr<ftk::Image> sampleImage(
+        const std::shared_ptr<ftk::Image>&,
+        const ftk::Size2I&);
 }

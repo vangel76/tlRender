@@ -50,6 +50,9 @@ namespace tl
                 p.path.get());
         }
 
+        // Before the thread below, which waits for the frames it has asked
+        // for on its way out.
+        p.cancelReadPool();
         {
             std::unique_lock<std::mutex> lock(p.mutex.mutex);
             p.thread.running = false;

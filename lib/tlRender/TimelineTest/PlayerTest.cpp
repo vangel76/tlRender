@@ -183,6 +183,7 @@ namespace tl
             _readBehind();
             _preroll();
             _playEveryFrame();
+            _backgroundRelease();
             _outsideInOut();
             _jumps();
             _sameTick();
@@ -838,6 +839,45 @@ namespace tl
             FTK_CHECK(!player->isBuffering());
             FTK_CHECK(player->getCurrentTime() > timeRange.start_time());
             player->setPlayback(Playback::Stop);
+        }
+
+        void PlayerTest::_backgroundRelease()
+        {
+            // Closed while its frames are being read: the timeline is gone
+            // when the destructor returns, or soon after it when it is let go
+            // of in the background.
+            const ftk::Path path = ftk::expandSeq(
+                ftk::Path(TLRENDER_SAMPLE_DATA, "Seq/BART_2021-02-07.0001.jpg"));
+            if (!_context->getSystem<ReadSystem>()->getPlugin(path))
+            {
+                return;
+            }
+            for (const bool background : { false, true })
+            {
+                const size_t before = Timeline::getObjectCount();
+                PlayerOptions options;
+                options.backgroundRelease = background;
+                auto player = Player::create(
+                    _context, Timeline::create(_context, path), options);
+                player->setCompare({ Timeline::create(_context, path) });
+                FTK_CHECK(before + 2 == Timeline::getObjectCount());
+                for (int i = 0; i < 10; ++i)
+                {
+                    _context->tick();
+                    ftk::sleep(std::chrono::milliseconds(5));
+                }
+                player.reset();
+                if (background)
+                {
+                    const auto t = std::chrono::steady_clock::now();
+                    while (Timeline::getObjectCount() != before &&
+                        std::chrono::steady_clock::now() - t < std::chrono::seconds(30))
+                    {
+                        ftk::sleep(std::chrono::milliseconds(5));
+                    }
+                }
+                FTK_CHECK(before == Timeline::getObjectCount());
+            }
         }
 
         void PlayerTest::_playEveryFrame()
