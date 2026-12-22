@@ -961,7 +961,10 @@ namespace tl
         {
             IReadPlugin::_init(
                 "OpenEXR",
-                { { ".exr", FileType::Seq } },
+                {
+                    { ".exr", FileType::Seq },
+                    { ".cxr", FileType::Seq }
+                },
                 logSystem);
 
             setThreadCount();

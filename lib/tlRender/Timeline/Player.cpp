@@ -242,8 +242,59 @@ namespace tl
 
         // Free the cache here rather than into the image buffer pool, where
         // it would stay: nothing is going to fill it again.
-        p.thread.videoCache.clear();
-        ftk::Image::clearBufferPool();
+        struct Held
+        {
+            std::shared_ptr<Timeline> timeline;
+            std::vector<std::shared_ptr<Timeline> > compare;
+            std::map<OTIO_NS::RationalTime, std::vector<VideoFrame> > videoCache;
+            std::map<OTIO_NS::RationalTime, std::vector<VideoFrame> > videoNear;
+        };
+        auto held = std::make_shared<Held>();
+        held->videoCache.swap(p.thread.videoCache);
+        held->videoNear.swap(p.mutex.videoNear);
+        const auto release = [](Held& value)
+        {
+            // A frame at a time: the pool is locked while it is cleared, and
+            // whatever makes or frees an image meanwhile waits for it.
+            for (auto* cache : { &value.videoCache, &value.videoNear })
+            {
+                while (!cache->empty())
+                {
+                    cache->erase(cache->begin());
+                    ftk::Image::clearBufferPool();
+                }
+            }
+            ftk::Image::clearBufferPool();
+        };
+        std::shared_ptr<System> system;
+        if (p.playerOptions.backgroundRelease)
+        {
+            if (auto context = p.timeline->getContext())
+            {
+                system = context->getSystem<System>();
+            }
+        }
+        if (system)
+        {
+            // The timelines as well, and no reference left here that could be
+            // the last one.
+            held->timeline = std::move(p.timeline);
+            held->compare = p.compare->get();
+            p.compare.reset();
+            p.mutex.state.compare.clear();
+            p.thread.state.compare.clear();
+            p.thread.cacheKey.state.compare.clear();
+            system->release(
+                [held = std::move(held), release]() mutable
+                {
+                    release(*held);
+                    held.reset();
+                });
+        }
+        else
+        {
+            release(*held);
+        }
 
 #if defined(FTK_SDL2)
         if (p.sdlID > 0)

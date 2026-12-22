@@ -55,6 +55,7 @@ namespace tl
             void _dataWindowOutside();
             void _parallel();
             void _lineStep();
+            void _corona();
         };
     }
 }

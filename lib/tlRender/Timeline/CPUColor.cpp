@@ -219,10 +219,97 @@ namespace tl
         }
     }
 
+    namespace
+    {
+        // The points along each axis of a table: evenly spaced, or closer
+        // together in the darks by the square of their index.
+        std::vector<float> getPoints(int size, bool squared)
+        {
+            std::vector<float> out(size);
+            for (int i = 0; i < size; ++i)
+            {
+                const float v = i / static_cast<float>(size - 1);
+                out[i] = squared ? (v * v) : v;
+            }
+            return out;
+        }
+
+        // Where a value falls between the points.
+        void getPosition(
+            const std::vector<float>& points,
+            float value,
+            int& index,
+            float& frac)
+        {
+            const auto i = std::upper_bound(points.begin(), points.end(), value);
+            index = std::clamp(
+                static_cast<int>(i - points.begin()) - 1,
+                0,
+                static_cast<int>(points.size()) - 2);
+            frac = std::clamp(
+                (value - points[index]) / (points[index + 1] - points[index]),
+                0.F,
+                1.F);
+        }
+
+        // How far the grays are from the color when they are interpolated
+        // between the points.
+        float getGrayError(const CPUColor& color, const std::vector<float>& points)
+        {
+            const auto apply = [&color](const std::vector<float>& values)
+            {
+                std::vector<float> out;
+                for (const float v : values)
+                {
+                    out.insert(out.end(), { v, v, v, 1.F });
+                }
+                color.apply(out.data(), values.size());
+                for (float& v : out)
+                {
+                    v = std::isfinite(v) ? std::clamp(v, 0.F, 1.F) : 0.F;
+                }
+                return out;
+            };
+            std::vector<float> grays(256);
+            for (int i = 0; i < 256; ++i)
+            {
+                grays[i] = i / 255.F;
+            }
+            const std::vector<float> expected = apply(grays);
+            const std::vector<float> sampled = apply(points);
+            float out = 0.F;
+            for (int i = 0; i < 256; ++i)
+            {
+                int index = 0;
+                float frac = 0.F;
+                getPosition(points, grays[i], index, frac);
+                for (int j = 0; j < 3; ++j)
+                {
+                    const float a = sampled[index * 4 + j];
+                    const float b = sampled[(index + 1) * 4 + j];
+                    out += std::fabs(a + (b - a) * frac - expected[i * 4 + j]);
+                }
+            }
+            return out;
+        }
+    }
+
     CPUColorTable::CPUColorTable(const CPUColor& color, int size) :
         _size(std::max(size, 2))
     {
+        // Linear light is encoded for the display with a slope in the darks
+        // that evenly spaced points cut straight across, which showed the
+        // shadows of a render too dark. An input that is encoded already is
+        // followed best by those, so the grays say which it is.
         const size_t n = _size;
+        const std::vector<float> even = getPoints(_size, false);
+        const std::vector<float> squared = getPoints(_size, true);
+        const bool dark = getGrayError(color, squared) < getGrayError(color, even);
+        const std::vector<float>& points = dark ? squared : even;
+        for (int i = 0; i < 256; ++i)
+        {
+            getPosition(points, i / 255.F, _index[i], _frac[i]);
+        }
         std::vector<float> rgba(n * n * n * 4);
         float* c = rgba.data();
         for (size_t b = 0; b < n; ++b)
@@ -231,9 +318,9 @@ namespace tl
             {
                 for (size_t r = 0; r < n; ++r, c += 4)
                 {
-                    c[0] = r / static_cast<float>(n - 1);
-                    c[1] = g / static_cast<float>(n - 1);
-                    c[2] = b / static_cast<float>(n - 1);
+                    c[0] = points[r];
+                    c[1] = points[g];
+                    c[2] = points[b];
                     c[3] = 1.F;
                 }
             }
@@ -258,16 +345,9 @@ namespace tl
 
     void CPUColorTable::apply(uint8_t* rgba, size_t count) const
     {
-        // Where each byte value falls between the table's points.
         const int n = _size;
-        int index[256];
-        float frac[256];
-        for (int i = 0; i < 256; ++i)
-        {
-            const float v = i / 255.F * (n - 1);
-            index[i] = std::min(static_cast<int>(v), n - 2);
-            frac[i] = v - index[i];
-        }
+        const auto& index = _index;
+        const auto& frac = _frac;
         const size_t dg = n * 3;
         const size_t db = n * n * 3;
         for (size_t i = 0; i < count; ++i, rgba += 4)

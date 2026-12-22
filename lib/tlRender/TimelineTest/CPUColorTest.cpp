@@ -152,6 +152,32 @@ namespace tl
                 FTK_CHECK(closeShare > .97);
                 FTK_CHECK(alpha);
             }
+
+            // The shadows of linear light through a plain encoding for the
+            // display, which is at its steepest there.
+            {
+                OCIOOptions ocio;
+                ocio.enabled = true;
+                ocio.input = "Linear Rec.709 (sRGB)";
+                ocio.display = config->getDefaultDisplay();
+                ocio.view = "Un-tone-mapped";
+                const CPUColor color(ocio, LUTOptions(), DisplayOptions(), true);
+                const CPUColorTable table(color);
+                int maxDiff = 0;
+                for (int i = 0; i < 64; ++i)
+                {
+                    const uint8_t v = static_cast<uint8_t>(i);
+                    uint8_t result[] = { v, v, v, 255 };
+                    table.apply(result, 1);
+                    float expected[] = { i / 255.F, i / 255.F, i / 255.F, 1.F };
+                    color.apply(expected, 1);
+                    maxDiff = std::max(maxDiff, static_cast<int>(std::abs(
+                        std::clamp(expected[0], 0.F, 1.F) * 255.F - result[0])));
+                }
+                _print(ftk::Format("Linear shadows: largest difference {0}/255").
+                    arg(maxDiff));
+                FTK_CHECK(maxDiff <= 3);
+            }
 #endif // TLRENDER_OCIO
         }
     }

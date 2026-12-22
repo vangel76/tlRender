@@ -10,13 +10,17 @@
 #include <ftk/Core/Format.h>
 #include <ftk/Core/String.h>
 #include <ftk/Core/LogSystem.h>
+#include <ftk/Core/OS.h>
 #include <ftk/Core/Timer.h>
 
 #if defined(TLRENDER_OCIO)
 #include <OpenColorIO/OpenColorIO.h>
 #endif // TLRENDER_OCIO
 
+#include <condition_variable>
+#include <list>
 #include <mutex>
+#include <thread>
 
 #if defined(TLRENDER_OCIO)
 namespace OCIO = OCIO_NAMESPACE;
@@ -81,6 +85,17 @@ namespace tl
     {
         std::vector<std::weak_ptr<Player> > players;
         std::shared_ptr<ftk::Timer> logTimer;
+
+        // What release() was given; the thread is started by the first.
+        struct Release
+        {
+            std::list<std::function<void()> > functions;
+            bool stopped = false;
+            std::condition_variable cv;
+            std::mutex mutex;
+            std::thread thread;
+        };
+        Release release;
     };
 
     System::System(const std::shared_ptr<ftk::Context>& context) :
@@ -122,6 +137,7 @@ namespace tl
 
     System::~System()
     {
+        shutdown();
 #if defined(TLRENDER_OCIO)
         OCIO::ResetToDefaultLoggingFunction();
         std::unique_lock<std::mutex> lock(ocioLogMutex);
@@ -138,6 +154,67 @@ namespace tl
             context->addSystem(out);
         }
         return out;
+    }
+
+    void System::release(std::function<void()> value)
+    {
+        FTK_P();
+#if !defined(__EMSCRIPTEN__)
+        {
+            std::unique_lock<std::mutex> lock(p.release.mutex);
+            if (!p.release.stopped)
+            {
+                p.release.functions.push_back(std::move(value));
+                if (!p.release.thread.joinable())
+                {
+                    p.release.thread = std::thread(
+                        [this]
+                        {
+                            ftk::setCurrentThreadName("tl:release");
+                            auto& release = _p->release;
+                            std::unique_lock<std::mutex> lock(release.mutex);
+                            while (true)
+                            {
+                                release.cv.wait(
+                                    lock,
+                                    [&release]
+                                    {
+                                        return release.stopped || !release.functions.empty();
+                                    });
+                                if (release.functions.empty())
+                                {
+                                    return;
+                                }
+                                {
+                                    auto function = std::move(release.functions.front());
+                                    release.functions.pop_front();
+                                    lock.unlock();
+                                    function();
+                                }
+                                lock.lock();
+                            }
+                        });
+                }
+                p.release.cv.notify_one();
+                return;
+            }
+        }
+#endif // __EMSCRIPTEN__
+        value();
+    }
+
+    void System::shutdown()
+    {
+        FTK_P();
+        {
+            std::unique_lock<std::mutex> lock(p.release.mutex);
+            p.release.stopped = true;
+        }
+        p.release.cv.notify_one();
+        if (p.release.thread.joinable())
+        {
+            p.release.thread.join();
+        }
     }
 
     void System::tick()
